@@ -1,0 +1,15 @@
+# Административные API и публикация проверяют JWT на gateway.
+# admin-login не требует JWT: это входная точка до создания Auth-сессии; пароль проверяет Supabase Auth.
+# kiosk-api принимает anon JWT из публичного kiosk client, затем проверяет
+# одноразовый QR/session_key на сервере и выполняет записи с service_role.
+[functions.admin-api]
+verify_jwt = true
+
+[functions.kiosk-api]
+verify_jwt = true
+
+[functions.publish-game]
+verify_jwt = true
+
+[functions.admin-login]
+verify_jwt = false

@@ -1,153 +1,220 @@
-<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="robots" content="noindex,nofollow">
-  <meta name="theme-color" content="#050914">
-  <title>СибКодБокс — панель управления</title>
-  <link rel="stylesheet" href="assets/teacher.css">
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script src="app-config.js"></script>
-  <script src="js/shared.js"></script>
-  <script defer src="js/teacher.js"></script>
-</head>
-<body>
-  <div class="backdrop"></div>
-  <section id="loginView" class="login-view">
-    <form id="loginForm" class="login-card">
-      <div class="brand-icon">S<span>+</span></div>
-      <div class="eyebrow">SIBCODEBOX CONTROL</div>
-      <h1>Панель управления</h1>
-      <p>Выбери тип доступа. У учителей общий пароль, у разработчика — отдельный.</p>
-      <label>Тип доступа
-        <select id="loginRole" autocomplete="off" required>
-          <option value="teacher">Учитель</option>
-          <option value="developer">Разработчик</option>
-        </select>
-      </label>
-      <label>Пароль<input id="loginPassword" type="password" autocomplete="current-password" required placeholder="Введите пароль доступа"></label>
-      <button class="btn primary" type="submit" id="loginButton">ВОЙТИ</button>
-      <div id="loginStatus" class="status"></div>
-    </form>
-  </section>
+import {
+  corsHeaders, errorResponse, jsonResponse, readJson, requireAdmin,
+  normalizeNick, stringValue, sha256Hex, randomToken,
+} from "../_shared/common.ts";
 
-  <div id="appView" class="app-view hidden">
-    <header class="topbar">
-      <div class="brand"><div class="brand-icon small">S<span>+</span></div><div><strong>СИБКОДБОКС</strong><small>ПАНЕЛЬ УПРАВЛЕНИЯ</small></div></div>
-      <div class="header-right"><span id="roleBadge" class="role-badge">—</span><span id="userEmail" class="user-email"></span><button id="logoutButton" class="btn ghost">ВЫЙТИ</button></div>
-    </header>
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
+  if (req.method !== "POST") return errorResponse("METHOD_NOT_ALLOWED", 405);
 
-    <main class="container">
-      <div id="globalStatus" class="global-status" aria-live="polite"></div>
-      <nav class="tabs" aria-label="Разделы панели">
-        <button class="tab active" data-tab="sessionsPanel">🎫 QR-сессии</button>
-        <button class="tab" data-tab="gamesPanel">🎮 Игры</button>
-        <button class="tab" data-tab="recordsPanel">🚩 Нарушители</button>
-        <button class="tab" data-tab="maintenancePanel">🔧 Техработы</button>
-      </nav>
+  try {
+    const { client, admin } = await requireAdmin(req);
+    const body = await readJson(req);
+    const action = stringValue(body.action, 60);
 
-      <section id="sessionsPanel" class="panel active">
-        <div class="section-head"><div><div class="eyebrow">ACCESS PASSES</div><h1>Создание QR-сессии</h1><p>Одноразовый QR-код с серверным сроком действия.</p></div><div class="stat-pill" id="sessionsCount">Сессий: —</div></div>
-        <div class="grid two">
-          <article class="card">
-            <h2>Новая сессия</h2>
-            <form id="sessionForm">
-              <label>Ник / имя игрока <input id="sessionOwner" maxlength="40" placeholder="Например, Player 01"></label>
-              <label>Класс (необязательно) <input id="sessionClass" maxlength="12" placeholder="8А"></label>
-              <label>Длительность
-                <select id="sessionMinutes"><option value="5">5 минут</option><option value="10" selected>10 минут</option><option value="15">15 минут</option><option value="20">20 минут</option><option value="30">30 минут</option><option value="45">45 минут</option><option value="60">1 час</option><option value="90">1 час 30 минут</option><option value="120">2 часа</option></select>
-              </label>
-              <button class="btn primary block" id="createSessionButton" type="submit">СОЗДАТЬ QR-КОД</button>
-              <div id="sessionStatus" class="status"></div>
-            </form>
-          </article>
-          <article class="card qr-card">
-            <h2>QR-код доступа</h2>
-            <div id="qrEmpty" class="qr-empty"><div>▦</div><p>Заполни форму, чтобы создать сессию</p></div>
-            <div id="qrResult" class="qr-result hidden">
-              <canvas id="qrCanvas" width="280" height="280"></canvas>
-              <strong id="qrOwnerLabel">Игрок</strong>
-              <span id="qrExpiryLabel">Истекает: —</span>
-              <div class="qr-actions"><button id="printQrButton" class="btn ghost">ПЕЧАТЬ</button><button id="copyQrButton" class="btn ghost">КОПИРОВАТЬ QR-ТЕКСТ</button></div>
-            </div>
-          </article>
-        </div>
-        <article class="card">
-          <div class="card-heading"><div><h2>Последние сессии</h2><p>Новые QR-коды одноразовые. Просроченные и использованные коды нельзя активировать повторно.</p></div><button id="refreshSessionsButton" class="btn ghost">ОБНОВИТЬ</button></div>
-          <div id="sessionsList" class="list empty-state">Список пока не загружен.</div>
-        </article>
-      </section>
+    if (action === "create_session") {
+      const minutes = Number(body.minutes);
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 720) return errorResponse("Длительность должна быть от 1 до 720 минут.");
+      const ownerName = stringValue(body.owner_name, 40) || "Игрок";
+      const ownerClass = stringValue(body.owner_class, 12) || null;
+      const token = randomToken(32);
+      const tokenHash = await sha256Hex(token);
+      const createdAt = new Date();
+      const qrExpiresAt = new Date(createdAt.getTime() + 30 * 60_000).toISOString();
+      const { data, error } = await client.from("sessions").insert({
+        qr_token_hash: tokenHash,
+        created_by: admin.userId,
+        owner_name: ownerName,
+        owner_class: ownerClass,
+        minutes,
+        qr_expires_at: qrExpiresAt,
+        expires_at: null,
+        status: "issued",
+      }).select("id,expires_at,created_at,minutes,owner_name,status").single();
+      if (error) throw error;
+      return jsonResponse({ ok: true, session: data, session_id: data.id, expires_at: qrExpiresAt, qr_expires_at: qrExpiresAt, owner_name: ownerName,
+        qr_payload: JSON.stringify({ type: "scbb-session", token, expires_at: qrExpiresAt, duration_minutes: minutes }) });
+    }
 
-      <section id="gamesPanel" class="panel">
-        <div class="section-head"><div><div class="eyebrow">GAME LIBRARY</div><h1>Каталог игр</h1><p>ZIP-публикация идёт через Edge Function; GitHub-токен хранится только в Supabase Secrets.</p></div><div class="stat-pill" id="gamesCount">Игр: —</div></div>
-        <div class="grid two">
-          <article class="card">
-            <h2>Добавить игру из ZIP</h2>
-            <form id="gameForm">
-              <label>Название игры<input id="gameTitle" required maxlength="80" placeholder="Название"></label>
-              <label>Описание<textarea id="gameDescription" required maxlength="1200" rows="3" placeholder="Кратко расскажи, что нужно делать в игре"></textarea></label>
-              <div class="form-row">
-                <label>Жанр<input id="gameGenre" required maxlength="50" placeholder="Аркада"></label>
-                <label>Разработчик<input id="gameDeveloper" required maxlength="80" placeholder="Имя или команда"></label>
-              </div>
-              <label class="upload-zone" for="gameZip"><span class="upload-icon">⇧</span><strong>Выбрать ZIP-архив</strong><small>Обязательно index.html и icon.png. До 4 МБ распакованного содержимого.</small><input id="gameZip" type="file" accept=".zip,application/zip" required></label>
-              <div id="zipInfo" class="zip-info">Архив не выбран.</div>
-              <button class="btn primary block" id="publishGameButton" type="submit">ЗАГРУЗИТЬ В GITHUB И ДОБАВИТЬ В КАТАЛОГ</button>
-              <div id="uploadStatus" class="status"></div>
-              <div class="progress hidden" id="uploadProgress"><div id="uploadProgressBar"></div></div>
-            </form>
-          </article>
-          <article class="card">
-            <div class="card-heading"><div><h2>Игры в каталоге</h2><p>Путь публикации: <code>games/&lt;slug&gt;/</code>, ветка <code>main</code>.</p></div><button id="refreshGamesButton" class="btn ghost">ОБНОВИТЬ</button></div>
-            <div id="gamesList" class="list empty-state">Каталог загружается…</div>
-          </article>
-        </div>
-        <article class="card developer-only hidden" id="developerTools">
-          <div class="card-heading"><div><h2>Инструменты разработчика</h2><p>Принудительное обновление версии каталога для подключённых автоматов.</p></div><button id="forceSyncButton" class="btn warning">ПРИНУДИТЕЛЬНАЯ СИНХРОНИЗАЦИЯ</button></div>
-          <p id="forceSyncStatus" class="status"></p>
-        </article>
-      </section>
+    if (action === "list_sessions") {
+      await client.from("sessions").update({ status: "expired", updated_at: new Date().toISOString() }).eq("status", "issued").lte("qr_expires_at", new Date().toISOString());
+      await client.from("sessions").update({ status: "expired", updated_at: new Date().toISOString() }).eq("status", "active").lte("expires_at", new Date().toISOString());
+      const { data, error } = await client.from("sessions")
+        .select("id,owner_name,owner_class,minutes,started_at,expires_at,qr_expires_at,status,created_at")
+        .order("created_at", { ascending: false }).limit(100);
+      if (error) throw error;
+      return jsonResponse({ ok: true, sessions: data || [] });
+    }
 
-      <section id="recordsPanel" class="panel">
-        <div class="section-head"><div><div class="eyebrow">NICKNAME MODERATION</div><h1>Нарушители</h1><p>Ники, совпадающие со стоп-листом или уже скрытые / заблокированные.</p></div><div class="stat-pill" id="offendersCount">Записей: —</div></div>
-        <article class="card">
-          <div class="card-heading"><div><h2>Стоп-лист</h2><p>Слова разделяются запятыми. Серверная проверка обязательна; этот список не заменяет Edge Function.</p></div><button id="saveStoplistButton" class="btn ghost">СОХРАНИТЬ</button></div>
-          <textarea id="stoplistInput" rows="3" placeholder="слово1, слово2, ..."></textarea>
-          <div id="stoplistStatus" class="status"></div>
-        </article>
-        <article class="card">
-          <div class="card-heading"><div><h2>Записи на проверку</h2><p>Скрытие или бан применяется ко всем рекордам с тем же нормализованным ником.</p></div><button id="refreshOffendersButton" class="btn ghost">ОБНОВИТЬ</button></div>
-          <div id="offendersList" class="list empty-state">Загружаем записи…</div>
-        </article>
-      </section>
+    if (action === "revoke_session") {
+      const id = stringValue(body.session_id, 80);
+      const { data, error } = await client.from("sessions").update({ status: "revoked", updated_at: new Date().toISOString() })
+        .eq("id", id).in("status", ["issued", "active"]).select("id").maybeSingle();
+      if (error) throw error;
+      if (!data) return errorResponse("Сессия уже завершена или не найдена.");
+      return jsonResponse({ ok: true });
+    }
 
-      <section id="maintenancePanel" class="panel">
-        <div class="section-head"><div><div class="eyebrow">KIOSK STATUS</div><h1>Технические работы</h1><p>Настройка статуса читается автоматами при подключении к сети.</p></div></div>
-        <article class="card maintenance-card">
-          <label>Состояние автомата<select id="maintenanceMode"><option value="off">🟢 Работает</option><option value="on">🔴 Технические работы</option></select></label>
-          <label>Сообщение<textarea id="maintenanceMessage" rows="4" maxlength="500" placeholder="Идут технические работы. Автомат скоро вернётся!"></textarea></label>
-          <button id="saveMaintenanceButton" class="btn primary">СОХРАНИТЬ НАСТРОЙКИ</button>
-          <div id="maintenanceStatus" class="status"></div>
-        </article>
-      </section>
-    </main>
-  </div>
+    if (action === "list_offenders") {
+      const [{ data: records, error: recordsError }, { data: games, error: gamesError }, { data: stopRow }, { data: blocks }] = await Promise.all([
+        client.from("records").select("id,game_id,nick,player_name,score,created_at,hidden,banned").order("created_at", { ascending: false }).limit(2000),
+        client.from("games").select("id,title"),
+        client.from("config").select("value").eq("key", "nickname_stoplist").maybeSingle(),
+        client.from("nick_blocks").select("normalized_nick,block_type"),
+      ]);
+      if (recordsError) throw recordsError;
+      if (gamesError) throw gamesError;
+      let words: string[] = [];
+      try { const parsed = JSON.parse(stopRow?.value || "[]"); if (Array.isArray(parsed)) words = parsed.map(String); } catch { /* пустой стоп-лист не переопределяет серверный SQL guard */ }
+      const blocked = new Set((blocks || []).map((row: { normalized_nick: string }) => row.normalized_nick));
+      const gameMap = new Map<string, string>();
+      for (const game of games || []) gameMap.set((game as { id: string; title: string }).id, (game as { id: string; title: string }).title);
+      const offenders = (records || []).filter((record: Record<string, unknown>) => {
+        const nick = String(record.nick || record.player_name || "");
+        const normalized = normalizeNick(nick);
+        const stopMatch = words.some((word) => normalized.includes(normalizeNick(word)));
+        return Boolean(record.hidden || record.banned || blocked.has(normalized) || stopMatch);
+      }).map((record: Record<string, unknown>) => ({ ...record, game_title: gameMap.get(String(record.game_id)) || record.game_id }));
+      return jsonResponse({ ok: true, offenders });
+    }
 
-  <div id="editGameModal" class="modal hidden" role="dialog" aria-modal="true">
-    <form id="editGameForm" class="modal-card">
-      <div class="card-heading"><h2>Редактировать игру</h2><button type="button" class="close-modal" data-close="editGameModal">×</button></div>
-      <input id="editGameId" type="hidden">
-      <label>Название<input id="editGameTitle" maxlength="80" required></label>
-      <label>Описание<textarea id="editGameDescription" maxlength="1200" rows="3"></textarea></label>
-      <div class="form-row"><label>Жанр<input id="editGameGenre" maxlength="50"></label><label>Разработчик<input id="editGameDeveloper" maxlength="80"></label></div>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close="editGameModal">ОТМЕНА</button><button type="submit" class="btn primary">СОХРАНИТЬ</button></div>
-      <div id="editGameStatus" class="status"></div>
-    </form>
-  </div>
+    if (action === "moderate_nick") {
+      const recordId = Number(body.record_id);
+      const mode = stringValue(body.mode, 20);
+      if (!Number.isInteger(recordId) || recordId < 1 || !["hidden", "banned"].includes(mode)) return errorResponse("Некорректные параметры модерации.");
+      const { data: record, error: recordError } = await client.from("records").select("id,nick,player_name").eq("id", recordId).single();
+      if (recordError || !record) return errorResponse("Рекорд не найден.", 404);
+      const { data: updated, error } = await client.rpc("moderate_records_by_nick", {
+        p_record_id: recordId, p_mode: mode, p_admin_id: admin.userId,
+      });
+      if (error) throw error;
+      return jsonResponse({ ok: true, updated: Number(updated || 0), nick: record.nick || record.player_name });
+    }
 
-  <div id="toast" class="toast"></div>
-</body>
-</html>
+    if (action === "get_stoplist") {
+      const { data, error } = await client.from("config").select("value").eq("key", "nickname_stoplist").maybeSingle();
+      if (error) throw error;
+      let words: string[] = [];
+      try { const parsed = JSON.parse(data?.value || "[]"); if (Array.isArray(parsed)) words = parsed.map(String); } catch { /* use empty */ }
+      return jsonResponse({ ok: true, words });
+    }
+
+    if (action === "set_stoplist") {
+      const source = Array.isArray(body.words) ? body.words : [];
+      const words = [...new Set(source.map((value) => stringValue(value, 60)).filter((value) => value.length >= 2))].slice(0, 100);
+      const { error } = await client.from("config").upsert({ key: "nickname_stoplist", value: JSON.stringify(words) });
+      if (error) throw error;
+      return jsonResponse({ ok: true, words });
+    }
+
+    if (action === "get_maintenance") {
+      const { data, error } = await client.from("config").select("key,value").in("key", ["maintenance_mode", "maintenance_message", "maintenance_reason"]);
+      if (error) throw error;
+      const config = Object.fromEntries((data || []).map((row) => [row.key, row.value]));
+      return jsonResponse({ ok: true, mode: config.maintenance_mode || "off", message: config.maintenance_message || "Идут технические работы.", reason: config.maintenance_reason || "" });
+    }
+
+    if (action === "set_maintenance") {
+      const mode = body.mode === "on" ? "on" : "off";
+      const message = stringValue(body.message, 500) || "Автомат временно недоступен.";
+      const reason = stringValue(body.reason, 500);
+      if (mode === "on" && reason.length < 5) return errorResponse("Укажите причину отключения (не менее 5 символов).");
+      const { error } = await client.from("config").upsert([
+        { key: "maintenance_mode", value: mode }, { key: "maintenance_message", value: message },
+        { key: "maintenance_reason", value: mode === "on" ? reason : "" },
+      ]);
+      if (error) throw error;
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === "get_kiosk_theme") {
+      const { data, error } = await client.from("config").select("value").eq("key", "kiosk_theme").maybeSingle();
+      if (error) throw error;
+      let theme: Record<string, unknown> = {};
+      try { theme = JSON.parse(data?.value || "{}"); } catch { /* use defaults */ }
+      return jsonResponse({ ok: true, theme });
+    }
+
+    if (action === "set_kiosk_theme") {
+      if (admin.role !== "superadmin") return errorResponse("Только главный администратор может менять оформление.", 403);
+      const raw = (body.theme && typeof body.theme === "object" ? body.theme : {}) as Record<string, unknown>;
+      const color = (value: unknown, fallback: string) => /^#[0-9a-fA-F]{6}$/.test(String(value || "")) ? String(value) : fallback;
+      const theme = {
+        accent: color(raw.accent, "#16d9f2"), accent2: color(raw.accent2, "#31e79a"),
+        background: color(raw.background, "#050914"), logo: stringValue(raw.logo, 12) || "S+",
+        logoUrl: /^https:\/\//i.test(String(raw.logoUrl || "")) ? stringValue(raw.logoUrl, 500) : "",
+        title: stringValue(raw.title, 60) || "СИБКОДБОКС", subtitle: stringValue(raw.subtitle, 100) || "АРКАДНЫЙ ИГРОВОЙ АВТОМАТ",
+        hint: stringValue(raw.hint, 140) || "Отсканируйте QR-код для доступа",
+        backgroundImage: /^https:\/\//i.test(String(raw.backgroundImage || "")) ? stringValue(raw.backgroundImage, 500) : ""
+      };
+      const { error } = await client.from("config").upsert({ key: "kiosk_theme", value: JSON.stringify(theme) });
+      if (error) throw error;
+      return jsonResponse({ ok: true, theme, updated_at: new Date().toISOString() });
+    }
+
+    if (action === "list_admins") {
+      if (admin.role !== "superadmin") return errorResponse("Только главный администратор может управлять пользователями.", 403);
+      const { data, error } = await client.from("admins").select("id,username,role,created_at").order("created_at", { ascending: true });
+      if (error) throw error;
+      return jsonResponse({ ok: true, admins: data || [] });
+    }
+
+    if (action === "set_admin_role") {
+      if (admin.role !== "superadmin") return errorResponse("Недостаточно прав.", 403);
+      const userId = stringValue(body.user_id, 80);
+      const role = stringValue(body.role, 20);
+      if (!userId || !["teacher", "developer", "superadmin"].includes(role)) return errorResponse("Некорректная роль или пользователь.");
+      if (userId === admin.userId && role !== "superadmin") return errorResponse("Нельзя снять собственную роль главного администратора.", 403);
+      const { error } = await client.from("admins").update({ role }).eq("id", userId);
+      if (error) throw error;
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === "revoke_admin") {
+      if (admin.role !== "superadmin") return errorResponse("Недостаточно прав.", 403);
+      const userId = stringValue(body.user_id, 80);
+      if (!userId || userId === admin.userId) return errorResponse("Нельзя отозвать собственный доступ.", 403);
+      const { error } = await client.from("admins").delete().eq("id", userId);
+      if (error) throw error;
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === "force_sync") {
+      if (!["developer", "superadmin"].includes(admin.role)) return errorResponse("Недостаточно прав.", 403);
+      const requestedAt = new Date().toISOString();
+      const { error } = await client.from("config").upsert({ key: "catalog_sync_version", value: requestedAt });
+      if (error) throw error;
+      return jsonResponse({ ok: true, requested_at: requestedAt });
+    }
+
+    if (action === "update_game") {
+      if (!["developer", "superadmin"].includes(admin.role)) return errorResponse("Недостаточно прав.", 403);
+      const game = (body.game || {}) as Record<string, unknown>;
+      const id = stringValue(game.id, 120);
+      const patch = {
+        title: stringValue(game.title, 80), description: stringValue(game.description, 1200),
+        genre: stringValue(game.genre, 50) || "Аркада", developer: stringValue(game.developer, 80) || "Не указан",
+        updated_at: new Date().toISOString(),
+      };
+      if (!id || !patch.title) return errorResponse("Укажи ID и название игры.");
+      const { error } = await client.from("games").update(patch).eq("id", id);
+      if (error) throw error;
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === "delete_game") {
+      if (!["developer", "superadmin"].includes(admin.role)) return errorResponse("Недостаточно прав.", 403);
+      const id = stringValue(body.game_id, 120);
+      const { error } = await client.from("games").update({ is_active: false, updated_at: new Date().toISOString() }).eq("id", id);
+      if (error) throw error;
+      return jsonResponse({ ok: true, archived: true });
+    }
+
+    return errorResponse("UNKNOWN_ACTION", 404);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "UNKNOWN_ERROR";
+    const status = message.includes("AUTH") ? 401 : message.includes("ROLE") ? 403 : 500;
+    console.error("admin-api:", message);
+    return errorResponse(message, status);
+  }
+});
