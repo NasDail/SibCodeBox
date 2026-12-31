@@ -25,9 +25,9 @@ export function serviceClient(): SupabaseClient {
   return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 }
 
-export type AdminContext = { userId: string; role: "teacher" | "developer"; email?: string };
+export type AdminContext = { userId: string; role: "teacher" | "developer" | "superadmin"; email?: string };
 
-export async function requireAdmin(req: Request, allowedRoles?: Array<"teacher" | "developer">): Promise<{ client: SupabaseClient; admin: AdminContext }> {
+export async function requireAdmin(req: Request, allowedRoles?: Array<"teacher" | "developer" | "superadmin">): Promise<{ client: SupabaseClient; admin: AdminContext }> {
   const header = req.headers.get("Authorization") || "";
   const token = header.replace(/^Bearer\s+/i, "").trim();
   if (!token) throw new Error("AUTH_REQUIRED");
@@ -36,8 +36,8 @@ export async function requireAdmin(req: Request, allowedRoles?: Array<"teacher" 
   if (error || !data.user) throw new Error("INVALID_AUTH_TOKEN");
   const { data: adminRow, error: adminError } = await client
     .from("admins").select("role").eq("id", data.user.id).maybeSingle();
-  if (adminError || !adminRow || !["teacher", "developer"].includes(adminRow.role)) throw new Error("ADMIN_ROLE_REQUIRED");
-  const role = adminRow.role as "teacher" | "developer";
+  if (adminError || !adminRow || !["teacher", "developer", "superadmin"].includes(adminRow.role)) throw new Error("ADMIN_ROLE_REQUIRED");
+  const role = adminRow.role as "teacher" | "developer" | "superadmin";
   if (allowedRoles && !allowedRoles.includes(role)) throw new Error("INSUFFICIENT_ROLE");
   return { client, admin: { userId: data.user.id, role, email: data.user.email } };
 }
@@ -69,7 +69,7 @@ export function normalizeNick(value: unknown): string {
 }
 
 export function isDeveloper(admin: AdminContext): boolean {
-  return admin.role === "developer";
+  return admin.role === "developer" || admin.role === "superadmin";
 }
 
 export function stringValue(value: unknown, max = 1000): string {

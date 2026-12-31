@@ -1,104 +1,170 @@
--- ============================================================
--- MIGRATION: legacy SCBB v9 -> vNext
--- Предполагается, что расширенная схема из scbb.txt уже применена.
--- Скрипт сохраняет config, tickets, records, incidents и старые поля.
--- Безопасно выполнять повторно.
--- ============================================================
+# СибКодБокс vNext
 
-begin;
-set local app.scbb_migration_mode = 'on';
+Комплект для обновления существующего игрового автомата и панели учителя. Статическая часть не содержит GitHub Personal Access Token, Supabase service-role key или паролей. В `app-config.js` находится только публичный Supabase URL и anon key (это браузерный ключ, его безопасность обеспечивается RLS и Edge Functions).
 
--- 1) Каталог из config.games_json переносится в games.
-do $$
-declare
-  v_json jsonb;
-  v_item jsonb;
-  v_id text;
-  v_title text;
-  v_slug text;
-  v_url text;
-  v_icon text;
-  v_desc text;
-  v_genre text;
-  v_developer text;
-begin
-  select value::jsonb into v_json from public.config where key = 'games_json';
-  if v_json is null or jsonb_typeof(v_json) <> 'array' then return; end if;
-  for v_item in select value from jsonb_array_elements(v_json) loop
-    v_id := coalesce(nullif(v_item->>'id',''), 'legacy-' || md5(v_item::text));
-    v_title := coalesce(nullif(v_item->>'title',''), 'Без названия');
-    v_slug := coalesce(nullif(v_item->>'slug',''), nullif(v_item->>'id',''), v_id);
-    if exists (select 1 from public.games g where g.slug = v_slug and g.id <> v_id) then
-      v_slug := v_slug || '-' || substr(md5(v_id), 1, 6);
-    end if;
-    v_url := coalesce(nullif(v_item->>'url',''), nullif(v_item->>'entry_url',''));
-    v_icon := coalesce(nullif(v_item->>'iconUrl',''), nullif(v_item->>'icon_url',''));
-    v_desc := coalesce(nullif(v_item->>'description',''), nullif(v_item->>'desc',''), '');
-    v_genre := coalesce(nullif(v_item->>'genre',''), 'Аркада');
-    v_developer := coalesce(nullif(v_item->>'developer',''), nullif(v_item->>'author',''), 'Не указан');
-    insert into public.games(id, slug, title, description, genre, developer, icon_url, repo_url, entry_url, files_json, legacy_json, is_active)
-    values (
-      v_id, v_slug, v_title, v_desc, v_genre, v_developer, v_icon,
-      coalesce(nullif(v_item->>'repo_url',''), 'https://github.com/NasDail/SibCodeBox'),
-      v_url,
-      case when jsonb_typeof(v_item->'files_json') = 'array' then v_item->'files_json' else '[]'::jsonb end,
-      v_item, true
-    )
-    on conflict (id) do update set
-      slug = excluded.slug,
-      title = excluded.title,
-      description = excluded.description,
-      genre = excluded.genre,
-      developer = excluded.developer,
-      icon_url = coalesce(excluded.icon_url, public.games.icon_url),
-      repo_url = coalesce(excluded.repo_url, public.games.repo_url),
-      entry_url = coalesce(excluded.entry_url, public.games.entry_url),
-      files_json = case when excluded.files_json = '[]'::jsonb then public.games.files_json else excluded.files_json end,
-      legacy_json = coalesce(public.games.legacy_json, '{}'::jsonb) || excluded.legacy_json,
-      is_active = true,
-      updated_at = now();
-  end loop;
-end $$;
+## 1. Состав проекта
 
--- 2) Существующие рекорды: player_name -> nick; не удаляем и не переписываем score/date.
-update public.records
-set nick = coalesce(nullif(trim(nick), ''), nullif(trim(player_name), ''), 'Игрок'),
-    player_name = coalesce(nullif(trim(player_name), ''), nullif(trim(nick), ''), 'Игрок')
-where nick is null or trim(nick) = '' or player_name is null or trim(player_name) = '';
+```text
+index.html                         игровой автомат
+teacher.html                      панель учителя / разработчика
+app-config.js                     публичные параметры клиента
+assets/kiosk.css                  стили автомата
+assets/teacher.css                стили панели
+js/audio.js                        перенесённая звуковая система старого автомата
+js/shared.js                       общие функции и IndexedDB
+js/kiosk.js                        карусель, QR, таймер, рекорды, Arduino, настройки
+js/teacher.js                      вход по раздельным паролям, QR, ZIP, модерация
+sw.js                              shell cache + офлайн-файлы игр из IndexedDB
+games/snake/                       тестовая «Змейка»
+games/reaction/                    тестовая «Реакция»
+games/guess-number/                тестовая «Угадай число»
+scbb.txt                           полная SQL-схема vNext
+supabase/migrations/001_v9_to_vnext.sql
+supabase/functions/admin-api/      административные операции
+supabase/functions/kiosk-api/      активация QR / запись рекорда
+supabase/functions/publish-game/   безопасная публикация ZIP в GitHub
+supabase/functions/_shared/        общие серверные функции
+supabase/config.toml               JWT-настройки функций
+```
 
--- 3) Обеспечиваем game row для старых рекордов; orphan FK станет согласованным.
-insert into public.games(id, slug, title, description, genre, developer, is_active)
-select distinct r.game_id,
-       'legacy-' || substr(md5(r.game_id), 1, 12),
-       'Старая игра (' || r.game_id || ')',
-       'Создана миграцией для сохранения исторических рекордов.',
-       'Архив', 'СибКодБокс', false
-from public.records r
-where r.game_id is not null
-  and not exists (select 1 from public.games g where g.id = r.game_id)
-on conflict (id) do nothing;
+## 2. Что изменено в архитектуре
 
--- После создания placeholder игр можно проверить старую FK.
-alter table public.records validate constraint records_game_id_fkey;
+- **Каталог игр:** новая версия читает `games`, а не `config.games_json`. `files_json` хранит список всех файлов игры: `path`, `raw_url`, `mime`, `size`. В `games/<slug>/` публикуются `index.html`, `icon.png` и остальные ассеты. На период миграции SQL-триггер пересобирает совместимый `config.games_json` из `games`; дополнительные поля старых карточек сохраняются в `games.legacy_json`, поэтому старые киоски продолжают получать прежний формат каталога.
+- **QR и сессии:** QR содержит случайный одноразовый 256-битный токен и время истечения QR. В БД хранится только SHA-256 токена. QR можно активировать в течение 30 минут после выдачи; после сканирования сервер запускает выбранную длительность сессии и возвращает `expires_at`. Сам QR повторно использовать нельзя.
+- **Таймер:** автомат вычисляет остаток как `expires_at - Date.now()`. Потеря интернета не останавливает и не продлевает текущую сессию. Новые QR без сети не принимаются, рекорд без сети не ставится в очередь и не считается сохранённым.
+- **Офлайн:** Service Worker кэширует оболочку автомата и CDN-библиотеки; синхронизатор получает все перечисленные в `files_json` файлы игр в IndexedDB. При запуске `kiosk.js` собирает HTML-документ из IndexedDB и встраивает найденные локальные ресурсы как data URL в `iframe` с opaque origin. Это не открывает игре IndexedDB или DOM автомата и поддерживает типовые относительные пути HTML/CSS/классических JS-скриптов. Сам Service Worker не управляет содержимым sandboxed iframe.
+- **Права:** `teacher` может выпускать QR, загружать игры и модерировать ники. `developer` дополнительно редактирует/архивирует игры и запускает синхронизацию. `superadmin` управляет всеми разделами, оформлением и ролями. Роль проверяется на сервере через Auth JWT и `admins`.
+- **GitHub:** токен существует только в Supabase Function Secrets. ZIP передаётся Edge Function; браузер не знает GitHub-токен.
+- **Совместимость:** звуковая система старого автомата вынесена в `js/audio.js`; перенесены рекорды, техработы, локальные настройки, экспорт настроек, Web Serial/Arduino и клавиатурное управление. Старые `tickets`, `records`, `incidents`, `config` и их данные сохраняются.
 
--- 4) Старые таблицы остаются. Добавляем индексы, если таблицы пришли из v9.
-create index if not exists idx_tickets_created_at on public.tickets(created_at desc);
-create index if not exists idx_incidents_created_at on public.incidents(created_at desc);
+## 3. Переход с v9
 
--- 5) В переходный период games_json остаётся для старых версий автомата.
--- Удаляем только секреты, которые не должны оставаться в config.
-delete from public.config where lower(key) in ('github_token','github_pat','gh_token','teacher_token','service_role_key','supabase_service_role_key');
+Делайте резервную копию Supabase и репозитория до миграции.
 
--- 6) Перестраиваем совместимый legacy JSON из таблицы games.
--- Все дополнительные поля старых карточек сохранены в games.legacy_json.
-select public.scbb_refresh_games_json();
+1. Откройте Supabase → SQL Editor и выполните `scbb.txt` целиком. Скрипт создаёт новые таблицы и функции, добавляет поля в `records`, индексирует данные, включает новые RLS-политики и оставляет legacy-таблицы на месте.
+2. В том же SQL Editor выполните `supabase/migrations/001_v9_to_vnext.sql`. Он копирует массив `config.games_json` в `games`, переносит `player_name` в `nick`, создаёт архивные карточки для game_id из старых записей, чтобы сохранить их ссылки, и оставляет `games_json` для переходного периода.
+3. Проверьте `games`, `sessions`, `admins`, `records`, `tickets`, `incidents`, `config`. Старые записи в `tickets` и `records` не удаляются. Старые `records.player_name` остаётся; новое приложение синхронно пишет `nick` и `player_name`.
+4. После успешного переноса не удаляйте `config.games_json`, пока на площадке работают старые автоматы. Удаление — только отдельным поздним шагом после инвентаризации всех киосков.
+5. При изменении `games` SQL-триггер обновляет зеркальный `config.games_json` для старых автоматов. Старые карточки сохраняют дополнительные ключи в `games.legacy_json`; новые карточки получают совместимые поля `id/title/description/genre/author/url/iconUrl`. Не отключайте триггер и не удаляйте `games_json`, пока работают старые автоматы.
+6. В старом `config` удаляются известные ключи с токенами (`github_token`, `github_pat`, `gh_token`, `teacher_token`, `service_role_key`). Старые RLS policies, опиравшиеся на скомпрометированный статический teacher-token, удаляются. Legacy `tickets` и исторические `records` сохраняются; анонимный автомат может только читать tickets и перевести `used` из false в true.
 
--- 7) Поднимаем catalog_sync_version: автоматы, которые слушают Realtime, увидят событие.
-insert into public.config(key, value) values ('catalog_sync_version', extract(epoch from now())::text)
-on conflict (key) do update set value = excluded.value;
+**Важное ограничение перехода:** старые QR-билеты из `tickets` остаются в базе, старые автоматы могут их прочитать и пометить использованными. Старый `teacher.html` с PIN/статическим токеном после новой RLS-схемы не сможет выпускать билеты или менять административные данные. Для новых QR используйте новый `teacher.html` и Auth. Это намеренный отказ от небезопасной старой авторизации.
 
-commit;
+## 4. Подготовка учётных записей
 
--- games_json остаётся зеркалом таблицы games, пока работает хотя бы один старый автомат.
--- ПОСЛЕ проверки всех автоматов можно удалить mirror trigger и games_json отдельной миграцией.
--- Не делайте это, пока на площадке остаются старые версии index.html.
+Панель использует Supabase Auth. Учителя и разработчики входят по email/паролю отдельных Auth-учётных записей; главный администратор дополнительно может входить по username-алиасу `Nas_Dail` через Edge Function `admin-login`.
+
+1. В Supabase → Authentication → Users создайте отдельные учётные записи учителя и разработчика. Публичную регистрацию отключите, если она не нужна.
+2. Скопируйте UUID и назначьте роли:
+
+```sql
+insert into public.admins(id, role) values
+  ('UUID_УЧИТЕЛЯ', 'teacher'),
+  ('UUID_РАЗРАБОТЧИКА', 'developer')
+on conflict (id) do update set role = excluded.role;
+```
+
+3. Пароли задавайте непосредственно в Supabase Auth. Не записывайте их в HTML, JavaScript, SQL, GitHub или переписку.
+4. Главный администратор создаётся отдельно после миграции `002_superadmin_interface.sql`; порядок настройки приведён в разделе 8.
+
+## 5. GitHub и Supabase Edge Functions
+
+Репозиторий: `NasDail/SibCodeBox`, ветка `main`, каталог публикации `games/`. Уже существующую папку `Games/` с заглавной буквы не удалять: новые игры будут публиковаться в отдельную `games/`.
+
+На компьютере с Supabase CLI:
+
+```powershell
+supabase login
+supabase link --project-ref otsuvtcxnbdxrodayeta
+```
+
+Добавьте GitHub token (fine-grained PAT с `Contents: Read and write` только для `NasDail/SibCodeBox`) в Secrets Supabase. В PowerShell команда выглядит так; сам токен вводится только в терминал, не в чат и не в HTML:
+
+```powershell
+supabase secrets set GITHUB_TOKEN=ВСТАВЬ_ТОКЕН_ЛОКАЛЬНО GITHUB_OWNER=NasDail GITHUB_REPO=SibCodeBox GITHUB_BRANCH=main GAMES_ROOT=games
+```
+
+`SUPABASE_URL` и `SUPABASE_SERVICE_ROLE_KEY` Edge Functions обычно получают как штатные системные переменные Supabase. Если в конкретной среде они не установлены автоматически, добавьте URL и service-role key через `supabase secrets set` локально. Service-role key никогда не помещайте в `app-config.js`.
+
+Разверните функции:
+
+```powershell
+supabase functions deploy admin-login --no-verify-jwt
+supabase functions deploy admin-api
+supabase functions deploy kiosk-api
+supabase functions deploy publish-game
+```
+
+`supabase/config.toml` включает JWT-проверку gateway. `admin-login` разрешает username-алиас через `admins` и проверяет пароль стандартным Supabase Auth `signInWithPassword`; функция возвращает Auth-сессию браузеру. Для `admin-login` выключена gateway-проверка JWT, поскольку пользователь ещё не вошёл; проверка пароля выполняется внутри Supabase Auth. `admin-api` дополнительно проверяет пользователя через Supabase Auth и роль `admins`. `kiosk-api` вызывается публичным автоматом с anon JWT, но каждая операция защищена одноразовым QR-токеном или session key. `publish-game` повторно проверяет Auth и роль перед доступом к GitHub.
+
+## 6. Публикация статики
+
+Скопируйте содержимое каталога `SibCodeBox-main` в корень репозитория `NasDail/SibCodeBox` и закоммитьте изменения. Не заменяйте старую папку `Games/` автоматически. Убедитесь, что в репозитории присутствуют `games/snake`, `games/reaction`, `games/guess-number`, `assets/`, `js/`, `app-config.js`, `sw.js`, `index.html`, `teacher.html` и `supabase/`.
+
+Автомат открывайте по HTTPS (GitHub Pages/другой HTTPS-хостинг) или на `localhost`. Камера и Service Worker не работают на обычном HTTP в локальной сети. После первой загрузки в онлайне дождитесь статуса «ОФЛАЙН-КЭШ: ГОТОВ» и синхронизации каталога.
+
+## 7. ZIP-правила
+
+Архив должен включать `index.html` и `icon.png` в корне. Допускается одна общая папка-обёртка вокруг файлов: импортёр распознаёт её и поднимает содержимое на уровень игры. Вложенные каталоги, CSS, JS, изображения, аудио и прочие ассеты сохраняют относительные пути. Служебные `.log`, `.DS_Store`, `Thumbs.db`, `__MACOSX` пропускаются. Ограничение текущей версии: до 80 файлов и до 4 МиБ распакованных данных на игру. Пример `AutorallyM_game.zip` проходит проверку структуры после удаления обёртки `AutorallyM_game/`; большие `.log` из примера игнорируются.
+
+## 8. Клавиши автомата
+
+- `←` / `→` — перемещение по карусели (при активной сессии).
+- `Enter` — запуск выбранной игры.
+- `Esc` — назад / выйти из игры; игры передают `SCBB_GAME_ESCAPE` через `postMessage`.
+- `F` — полный экран.
+- `M` — звук.
+- `F2` — настройки.
+- `R` — таблица рекордов.
+
+Тестовые игры отправляют результат в оболочку сообщением `postMessage({ type: 'SCORE', score }, '*')`.
+
+## 9. Безопасность и ограничения
+
+- Это комплект исходников и SQL для развёртывания, а не уже подключённый или проверенный в твоём Supabase проект. После настройки Auth, ролей, Secrets и деплоя Edge Functions нужно выполнить тестовый проход с реальными QR и GitHub публикацией.
+- Anon key в браузере публичный по назначению. Безопасность зависит от RLS и серверных проверок; service-role/GitHub tokens публичными быть не должны.
+- Старый формат каталога может содержать только `url` и иконку. Миграция перенесёт метаданные, но не сможет угадать полный список ассетов, если в старом JSON не было `files_json`. Для гарантированного запуска такой игры офлайн её нужно повторно загрузить из полного ZIP через новую панель.
+- Игры запускаются в sandboxed iframe без `allow-same-origin` для изоляции от автомата. Локальные HTML/CSS/классические JS-ресурсы встраиваются в `srcdoc`; базовый loader переопределяет `fetch`, `setAttribute`, стандартные URL-свойства и CSS `url(...)`. Не гарантирована поддержка ES-модулей с import-графами, Web Worker/SharedWorker, Service Worker внутри игры, XHR, WebSocket, динамических URL, WASM через нестандартную загрузку и сторонних сетевых ресурсов в офлайн-режиме. Игры, требующие same-origin storage или доступа к родительской странице, нужно адаптировать.
+- Публикация делает отдельный GitHub Contents API commit для каждого файла. При ошибке посередине возможны уже опубликованные файлы без записи в `games`; временные частичные файлы придётся проверить вручную.
+- Кiosk проверяет отозванную онлайн-сессию примерно раз в 20 секунд; при потере сети не может узнать об удалённом отзыве и продолжает локальный таймер до ранее полученного `expires_at`. После восстановления связи серверная проверка снова выполняется.
+- Ник проверяется в клиенте для удобства и обязательно повторно сервером/SQL trigger. Старый legacy insert path оставлен только для рекордов без `session_id` на переходный период; после обновления всех установленных автоматов его следует удалить отдельной миграцией.
+- Потеря сети во время активной сессии: игра продолжает запускаться из IndexedDB, таймер идёт по серверному `expires_at`, новые QR не принимаются, рекорд без сети не отправляется и не буферизуется. После восстановления сети новый QR можно сканировать только после завершения предыдущей сессии.
+
+
+
+## 8. Главный администратор Nas_Dail и удалённое оформление
+
+1. Выполните `supabase/migrations/002_superadmin_interface.sql` после основной схемы и миграции `001_v9_to_vnext.sql`.
+2. Создайте отдельного пользователя в Supabase Dashboard → Authentication → Users. Используйте свой подтверждённый адрес электронной почты и уникальный пароль, сгенерированный менеджером паролей (не вставляйте его в HTML, GitHub или SQL-файлы).
+3. Скопируйте UUID созданного Auth-пользователя и выполните в SQL Editor:
+
+```sql
+insert into public.admins(id, username, role)
+values ('<AUTH_USER_UUID>', 'Nas_Dail', 'superadmin')
+on conflict (id) do update set username = excluded.username, role = 'superadmin';
+```
+
+4. Для входа по `Nas_Dail` разверните Edge Function `admin-login` вместе с остальными функциями:
+
+```bash
+supabase functions deploy admin-login
+supabase functions deploy admin-api
+supabase functions deploy kiosk-api
+supabase functions deploy publish-game
+```
+
+Функция разрешает логин-алиас только для записи `admins`, а пароль проверяет через Supabase Auth. Для обычных пользователей остаётся вход по email.
+5. Убедитесь, что в Edge Function environment доступны `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` и `SUPABASE_ANON_KEY`. GitHub PAT по-прежнему хранится только в Supabase Secrets как `GITHUB_TOKEN`.
+6. Главный администратор получает роль `superadmin`; права проверяются сервером в `requireAdmin` и `admin-api`. Скрытие вкладок в браузере — только интерфейсное удобство, не механизм безопасности.
+
+Пароль главного администратора намеренно не генерируется и не записывается в исходники: создайте его непосредственно в Supabase Auth, чтобы секрет не попал в историю чата или репозитория.
+
+### Удалённая конфигурация
+
+`config.kiosk_theme` хранит JSON с цветами, заголовками, логотипом, подсказкой и HTTPS-фоном. `maintenance_mode`, `maintenance_message` и `maintenance_reason` хранят статус и причину отключения. Кiosk читает настройки при старте, через Supabase Realtime и периодическую проверку; при офлайн-режиме последняя тема берётся из IndexedDB. Изменения автоматически применяются после восстановления соединения.
+
+### Важные замечания перед публикацией
+
+- Проверьте права RLS и секреты в Supabase, выполните миграции на тестовом проекте и сделайте резервную копию.
+- В архиве сохранена исходная структура репозитория и путь публикации `games/<slug>/` в ветке `main`.
+- Удалённое фоновое изображение должно быть доступно по HTTPS и иметь разрешение на загрузку с домена GitHub Pages.

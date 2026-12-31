@@ -15,10 +15,10 @@
   }) : null;
 
   const state = {
-    games: [], index: 0, activeSession: null, rotateTimer: null, clockTimer: null,
+    games: [], index: 0, carouselCycle: 1, bestRecords: {}, activeSession: null, rotateTimer: null, clockTimer: null,
     sessionTimer: null, scanRaf: null, cameraStream: null, scanCanvas: null,
     scanBusy: false, isGameRunning: false, lastScore: 0, lastGame: null,
-    maintenance: false, swReady: false, serialPort: null, serialReader: null,
+    maintenance: false, swReady: false, serialPort: null, serialReader: null, remoteTheme: null,
     lastSyncAt: null, syncInProgress: false, scoreSubmitting: false
   };
 
@@ -28,6 +28,7 @@
     el.classList.toggle('offline', !online);
     el.querySelector('span').textContent = label || (online ? 'Онлайн' : 'Нет интернета');
     $('scannerNetwork').textContent = online ? 'ONLINE' : 'OFFLINE';
+    if ($('scannerState')) $('scannerState').textContent = state.activeSession ? 'ДОСТУП РАЗРЕШЁН' : 'ОЖИДАНИЕ QR-КОДА';
     $('scannerNetwork').classList.toggle('offline', !online);
   }
 
@@ -233,6 +234,7 @@
       }
       localStorage.setItem('sib_last_game_sync', String(Date.now()));
       state.games = ready;
+      state.index = Math.min(state.index, ready.length - 1); state.carouselCycle = 1;
       state.lastSyncAt = Date.now();
       renderCarousel();
       $('catalogStatus').textContent = `Синхронизировано игр: ${ready.length}. Игры и файлы сохранены для офлайн-запуска.`;
@@ -270,6 +272,7 @@
       $('heroGenre').textContent = 'ОЖИДАНИЕ';
       $('heroDeveloper').textContent = 'СИБКОДБОКС';
       $('catalogCount').textContent = '0';
+      $('catalogCountLabel').textContent = 'ИГР';
       return;
     }
     state.index = Math.max(0, Math.min(state.index, state.games.length - 1));
@@ -299,10 +302,25 @@
       card.append(fallback, image, overlay, number, title);
       rail.appendChild(card);
     });
-    const active = rail.children[state.index];
+    const baseCards = [...rail.children];
+    baseCards.forEach(card => rail.appendChild(card.cloneNode(true)));
+    baseCards.forEach(card => rail.appendChild(card.cloneNode(true)));
+    const active = rail.children[state.carouselCycle * state.games.length + state.index];
     const activeCenter = active.offsetLeft + active.offsetWidth / 2;
     const viewportCenter = $('carouselRail').parentElement.clientWidth / 2;
     rail.style.transform = `translateX(${Math.max(-rail.scrollWidth + viewportCenter * 2, Math.min(0, viewportCenter - activeCenter))}px)`;
+    if (!rail.dataset.loopReady) {
+      rail.dataset.loopReady = '1';
+      rail.addEventListener('transitionend', () => {
+        if (event.target === rail && state.carouselCycle !== 1 && !state.activeSession) {
+          state.carouselCycle = 1;
+          const previous = rail.style.transition;
+          rail.style.transition = 'none';
+          renderCarousel();
+          requestAnimationFrame(() => { rail.style.transition = previous || ''; });
+        }
+      });
+    }
     const game = state.games[state.index];
     $('heroTitle').textContent = game.title || 'Без названия';
     $('heroDescription').textContent = game.description || game.desc || 'Описание игры пока не добавлено.';
@@ -310,23 +328,55 @@
     $('heroDeveloper').textContent = game.developer || game.author || 'Не указан разработчик';
     $('carouselIndex').textContent = `${String(state.index + 1).padStart(2, '0')} / ${String(state.games.length).padStart(2, '0')}`;
     $('catalogCount').textContent = String(state.games.length);
+    $('catalogCountLabel').textContent = gamePlural(state.games.length);
+    $('heroDifficulty').textContent = game.difficulty || 'Не указана';
+    $('heroDuration').textContent = game.duration_label || 'Свободная партия';
+    $('heroRecord').textContent = state.bestRecords[game.id] == null ? 'Загрузка…' : String(state.bestRecords[game.id]);
+    loadBestRecord(game);
     updateRecordsFilter();
+  }
+
+  function gamePlural(n) {
+    const value = Math.abs(Number(n)) % 100;
+    const last = value % 10;
+    if (value > 10 && value < 20) return 'ИГР';
+    if (last > 1 && last < 5) return 'ИГРЫ';
+    if (last === 1) return 'ИГРА';
+    return 'ИГР';
+  }
+  async function loadBestRecord(game) {
+    if (!sb) { state.bestRecords[game.id] = '—'; return; }
+    if (!navigator.onLine) { state.bestRecords[game.id] = '—'; return; }
+    if (Object.prototype.hasOwnProperty.call(state.bestRecords, game.id) && state.bestRecords[game.id] !== '—') return;
+    state.bestRecords[game.id] = null;
+    try {
+      const { data, error } = await sb.from('records').select('score').eq('game_id', game.id).eq('hidden', false).eq('banned', false).order('score', { ascending:false }).limit(1).maybeSingle();
+      if (error) throw error;
+      state.bestRecords[game.id] = data?.score ?? 0;
+      if (state.games[state.index]?.id === game.id) $('heroRecord').textContent = String(state.bestRecords[game.id]);
+    } catch (_) { state.bestRecords[game.id] = '—'; if (state.games[state.index]?.id === game.id) $('heroRecord').textContent = '—'; }
   }
 
   function moveGame(delta) {
     if (!state.activeSession || state.isGameRunning || !state.games.length) return;
-    state.index = (state.index + delta + state.games.length) % state.games.length;
+    const next = state.index + delta;
+    if (next < 0) state.carouselCycle = Math.max(0, state.carouselCycle - 1);
+    if (next >= state.games.length) state.carouselCycle = Math.min(2, state.carouselCycle + 1);
+    state.index = (next + state.games.length) % state.games.length;
     renderCarousel();
     SoundMaster?.focus?.();
   }
 
   function startAutoRotate() {
     stopAutoRotate();
+    if (state.games.length < 2 || state.activeSession || state.maintenance) return;
+    // Плавный шаг с CSS transition; цикл не прекращается до активации QR-сессии.
     state.rotateTimer = setInterval(() => {
-      if (state.activeSession || state.isGameRunning || state.games.length < 2) return;
+      if (state.activeSession || state.isGameRunning || state.maintenance || document.hidden) return;
+      if (state.index === state.games.length - 1) state.carouselCycle = Math.min(2, state.carouselCycle + 1);
       state.index = (state.index + 1) % state.games.length;
       renderCarousel();
-    }, 4300);
+    }, 3600);
   }
   function stopAutoRotate() { if (state.rotateTimer) clearInterval(state.rotateTimer); state.rotateTimer = null; }
 
@@ -361,6 +411,7 @@
       stopAutoRotate();
       $('scannerDock').classList.add('hidden');
       $('sessionHud').classList.remove('hidden');
+      if ($('scannerState')) $('scannerState').textContent = 'ДОСТУП РАЗРЕШЁН';
       $('heroTitle').textContent = 'Сессия активирована';
       $('heroDescription').textContent = 'Выбери игру стрелками и нажми Enter. Приятной игры!';
       toast(`Добро пожаловать, ${state.activeSession.owner_name}!`);
@@ -436,6 +487,7 @@
     setModal('resultModal', false);
     $('sessionHud').classList.add('hidden');
     $('scannerDock').classList.remove('hidden');
+    if ($('scannerState')) $('scannerState').textContent = 'ОЖИДАНИЕ QR-КОДА';
     if (state.cameraStream && navigator.onLine) scanFrame();
     state.lastScore = 0; state.lastGame = null;
     $('heroDescription').textContent = reason;
@@ -786,12 +838,14 @@
   async function checkMaintenance() {
     if (!navigator.onLine || !sb) return;
     try {
-      const { data, error } = await sb.from('config').select('key,value').in('key', ['maintenance_mode', 'maintenance_message']);
+      const { data, error } = await sb.from('config').select('key,value').in('key', ['maintenance_mode', 'maintenance_message', 'maintenance_reason']);
       if (error) throw error;
       const config = Object.fromEntries((data || []).map(row => [row.key, row.value]));
       const active = config.maintenance_mode === 'on';
       state.maintenance = active;
       $('maintenanceMessage').textContent = config.maintenance_message || 'Автомат временно недоступен.';
+      $('maintenanceReason').textContent = config.maintenance_reason ? `Причина: ${config.maintenance_reason}` : '';
+      if (active) stopAutoRotate(); else if (!state.activeSession && !state.rotateTimer) startAutoRotate();
       $('maintenanceOverlay').classList.toggle('hidden', !active);
       if (active) {
         if (state.isGameRunning) exitGame(true);
@@ -801,12 +855,44 @@
     } catch (error) { console.warn('Maintenance check:', error); }
   }
 
+  function applyRemoteTheme(theme = {}) {
+    const root = document.documentElement;
+    const validColor = (v, fallback) => /^#[0-9a-f]{6}$/i.test(String(v || '')) ? v : fallback;
+    root.style.setProperty('--cyan', validColor(theme.accent, '#16d9f2'));
+    root.style.setProperty('--green', validColor(theme.accent2, '#31e79a'));
+    root.style.setProperty('--bg', validColor(theme.background, '#050914'));
+    if (theme.title) $('brandTitle').textContent = theme.title;
+    if (theme.subtitle) $('brandSubtitle').textContent = theme.subtitle;
+    if (theme.logoUrl && /^https:\/\//i.test(theme.logoUrl)) { const img = document.createElement('img'); img.src = theme.logoUrl; img.alt = 'Логотип СибКодБокс'; img.referrerPolicy = 'no-referrer'; $('brandLogo').replaceChildren(img); } else if (theme.logo) $('brandLogo').textContent = theme.logo;
+    if (theme.hint) $('scannerStatus').textContent = theme.hint;
+    if (theme.backgroundImage && /^https:\/\//i.test(theme.backgroundImage)) {
+      const parsedUrl = new URL(theme.backgroundImage);
+      const ambient = document.querySelector('.ambient');
+      if (parsedUrl.protocol === 'https:' && ambient) { ambient.style.backgroundImage = `linear-gradient(rgba(5,9,20,.78),rgba(5,9,20,.9)),url("${parsedUrl.href}")`; ambient.style.backgroundSize = 'cover'; ambient.style.backgroundPosition = 'center'; }
+    } else { const ambient = document.querySelector('.ambient'); if (ambient) ambient.style.backgroundImage = ''; }
+  }
+  async function loadRemoteTheme() {
+    if (!sb) return;
+    if (!navigator.onLine) { const cached = await S.idbGet('meta','kiosk_theme').catch(() => null); if (cached?.value) applyRemoteTheme(cached.value); return; }
+    try {
+      const { data, error } = await sb.from('config').select('value').eq('key','kiosk_theme').maybeSingle();
+      if (error) throw error;
+      const theme = S.safeJson(data?.value, {});
+      state.remoteTheme = theme; applyRemoteTheme(theme);
+      await S.idbPut('meta', { key:'kiosk_theme', value:theme, saved_at:new Date().toISOString() });
+    } catch (error) {
+      const cached = await S.idbGet('meta','kiosk_theme').catch(() => null);
+      if (cached?.value) applyRemoteTheme(cached.value);
+      console.warn('Kiosk theme:', error);
+    }
+  }
+
   function subscribeRealtime() {
     if (!sb) return;
     sb.channel('scbb-kiosk-catalog')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'games' }, () => syncCatalog(true))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'config', filter: 'key=eq.catalog_sync_version' }, () => syncCatalog(true))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'config', filter: 'key=eq.maintenance_mode' }, checkMaintenance)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'config' }, payload => { if (['maintenance_mode','maintenance_message','maintenance_reason','kiosk_theme'].includes(payload.new?.key || payload.old?.key)) { checkMaintenance(); loadRemoteTheme(); } })
       .subscribe();
   }
 
@@ -964,7 +1050,7 @@
 
   function setupEvents() {
     addEventListener('keydown', keyboardHandler);
-    addEventListener('online', () => { setCloud(true); syncCatalog(false); checkMaintenance(); validateActiveSession(); if (!state.activeSession && state.cameraStream) scanFrame(); });
+    addEventListener('online', () => { setCloud(true); syncCatalog(false); checkMaintenance(); loadRemoteTheme(); validateActiveSession(); if (!state.activeSession && state.cameraStream) scanFrame(); });
     addEventListener('offline', () => { setCloud(false); $('catalogStatus').textContent = 'Интернет пропал. Текущая сессия продолжает идти до expires_at; новые QR и рекорды недоступны.'; });
     $('btnFullscreen').addEventListener('click', () => {
       if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
@@ -1007,6 +1093,7 @@
     await syncCatalog(false);
     if (state.activeSession) startSessionTicker();
     checkMaintenance();
+    loadRemoteTheme();
     subscribeRealtime();
     setInterval(checkMaintenance, 20000);
     setInterval(() => { if (state.activeSession) validateActiveSession(); }, 20000);

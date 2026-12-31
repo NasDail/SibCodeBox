@@ -34,7 +34,7 @@ Deno.serve(async (req: Request) => {
   if (req.method !== "POST") return errorResponse("METHOD_NOT_ALLOWED", 405);
 
   try {
-    const { client } = await requireAdmin(req, ["teacher", "developer"]);
+    const { client } = await requireAdmin(req, ["teacher", "developer", "superadmin"]);
     const body = await readJson(req);
     if (body.action !== "publish") return errorResponse("UNKNOWN_ACTION", 404);
 

@@ -40,9 +40,11 @@
   function showApp() {
     $('loginView').classList.add('hidden');
     $('appView').classList.remove('hidden');
-    $('roleBadge').textContent = state.role === 'developer' ? 'DEVELOPER' : 'TEACHER';
+    $('roleBadge').textContent = state.role === 'superadmin' ? 'SUPER ADMIN' : state.role === 'developer' ? 'DEVELOPER' : 'TEACHER';
     $('userEmail').textContent = state.user?.email || '';
-    $('developerTools').classList.toggle('hidden', state.role !== 'developer');
+    $('developerTools').classList.toggle('hidden', !['developer','superadmin'].includes(state.role));
+    document.querySelectorAll('.superadmin-only').forEach(el => el.classList.toggle('hidden', state.role !== 'superadmin'));
+    if (state.role === 'superadmin') { loadTheme().catch(e => toast(e.message,true)); loadAdmins().catch(e => toast(e.message,true)); }
     loadAll().catch(error => toast(error.message, true));
   }
 
@@ -50,9 +52,9 @@
     const { data: { user } } = await sb.auth.getUser();
     if (!user) return false;
     const { data, error } = await sb.from('admins').select('role').eq('id', user.id).maybeSingle();
-    if (error || !data || !['teacher', 'developer'].includes(data.role)) {
+    if (error || !data || !['teacher', 'developer', 'superadmin'].includes(data.role)) {
       await sb.auth.signOut();
-      status('loginStatus', 'У этой учётной записи нет роли teacher/developer.', 'error');
+      status('loginStatus', 'У этой учётной записи нет административной роли.', 'error');
       return false;
     }
     state.user = user; state.role = data.role;
@@ -62,27 +64,35 @@
 
   async function login(event) {
     event.preventDefault();
-    const email = $('loginEmail').value.trim();
+    const identifier = $('loginIdentifier').value.trim();
     const password = $('loginPassword').value;
     $('loginButton').disabled = true;
     status('loginStatus', 'Проверяем учётную запись…');
     try {
-      const { data, error } = await sb.auth.signInWithPassword({ email, password });
-      if (error) throw error;
-      const { data: admin, error: roleError } = await sb.from('admins').select('role').eq('id', data.user.id).maybeSingle();
-      if (roleError) throw roleError;
-      if (!admin || !['teacher', 'developer'].includes(admin.role)) {
-        await sb.auth.signOut();
-        throw new Error('Учётная запись не добавлена в таблицу admins. Попроси администратора назначить роль.');
+      let user, role;
+      if (identifier.includes('@')) {
+        const { data, error } = await sb.auth.signInWithPassword({ email: identifier, password });
+        if (error) throw error;
+        user = data.user;
+        const { data: admin, error: roleError } = await sb.from('admins').select('role').eq('id', user.id).maybeSingle();
+        if (roleError) throw roleError;
+        role = admin?.role;
+      } else {
+        const { data, error } = await sb.functions.invoke('admin-login', { body: { username: identifier, password } });
+        if (error) throw new Error(error.message || 'Не удалось выполнить вход.');
+        if (!data?.ok || !data.session) throw new Error(data?.error || 'Неверный логин или пароль.');
+        const { error: sessionError } = await sb.auth.setSession({ access_token: data.session.access_token, refresh_token: data.session.refresh_token });
+        if (sessionError) throw sessionError;
+        user = data.user; role = data.role;
       }
-      state.user = data.user; state.role = admin.role;
-      showApp();
-      toast('Вход выполнен.');
-    } catch (error) {
-      status('loginStatus', error.message || 'Не удалось войти.', 'error');
-    } finally {
-      $('loginButton').disabled = false;
-    }
+      if (!user || !['teacher','developer','superadmin'].includes(role)) {
+        await sb.auth.signOut();
+        throw new Error('Учётная запись не назначена в таблице admins.');
+      }
+      state.user = user; state.role = role;
+      showApp(); toast('Вход выполнен.');
+    } catch (error) { status('loginStatus', error.message || 'Не удалось войти.', 'error'); }
+    finally { $('loginButton').disabled = false; }
   }
 
   async function logout() {
@@ -181,7 +191,7 @@
       main.append(title, sub);
       const actions = document.createElement('div'); actions.className = 'row-actions';
       const open = document.createElement('a'); open.className = 'btn ghost'; open.textContent = 'GITHUB'; open.href = game.repo_url || '#'; open.target = '_blank'; open.rel = 'noopener noreferrer'; actions.appendChild(open);
-      if (state.role === 'developer') {
+      if (['developer','superadmin'].includes(state.role)) {
         const edit = document.createElement('button'); edit.className = 'btn'; edit.textContent = 'ИЗМЕНИТЬ'; edit.addEventListener('click', () => openEditGame(game)); actions.appendChild(edit);
         if (game.is_active) {
           const archive = document.createElement('button'); archive.className = 'btn danger'; archive.textContent = 'УДАЛИТЬ'; archive.addEventListener('click', () => archiveGame(game)); actions.appendChild(archive);
@@ -278,7 +288,7 @@
   }
 
   function openEditGame(game) {
-    if (state.role !== 'developer') return;
+    if (!['developer','superadmin'].includes(state.role)) return;
     $('editGameId').value = game.id;
     $('editGameTitle').value = game.title || '';
     $('editGameDescription').value = game.description || '';
@@ -290,7 +300,7 @@
 
   async function saveGameEdits(event) {
     event.preventDefault();
-    if (state.role !== 'developer') return;
+    if (!['developer','superadmin'].includes(state.role)) return;
     try {
       await invoke('admin-api', { action: 'update_game', game: {
         id: $('editGameId').value,
@@ -305,7 +315,7 @@
   }
 
   async function archiveGame(game) {
-    if (state.role !== 'developer' || !confirm(`Убрать «${game.title}» из каталога? Файлы в GitHub останутся для возможности восстановления.`)) return;
+    if (!['developer','superadmin'].includes(state.role) || !confirm(`Убрать «${game.title}» из каталога? Файлы в GitHub останутся для возможности восстановления.`)) return;
     try { await invoke('admin-api', { action: 'delete_game', game_id: game.id }); await loadGames(); toast('Игра архивирована.'); }
     catch (error) { toast(error.message, true); }
   }
@@ -364,18 +374,19 @@
   async function loadMaintenance() {
     const data = await invoke('admin-api', { action: 'get_maintenance' });
     $('maintenanceMode').value = data.mode === 'on' ? 'on' : 'off';
-    $('maintenanceMessage').value = data.message || 'Идут технические работы. Автомат скоро вернётся!';
+    $('maintenanceMessage').value = data.message || 'Автомат временно недоступен.';
+    $('maintenanceReason').value = data.reason || '';
   }
 
   async function saveMaintenance() {
     try {
-      await invoke('admin-api', { action: 'set_maintenance', mode: $('maintenanceMode').value, message: $('maintenanceMessage').value.trim() });
+      await invoke('admin-api', { action: 'set_maintenance', mode: $('maintenanceMode').value, reason: $('maintenanceReason').value.trim(), message: $('maintenanceMessage').value.trim() });
       status('maintenanceStatus', 'Настройки сохранены. Онлайн-автоматы получат обновление через Realtime или следующую проверку.', 'success');
     } catch (error) { status('maintenanceStatus', error.message, 'error'); }
   }
 
   async function forceSync() {
-    if (state.role !== 'developer') return;
+    if (!['developer','superadmin'].includes(state.role)) return;
     $('forceSyncButton').disabled = true;
     status('forceSyncStatus', 'Отправляем новую версию каталога…');
     try {
@@ -383,6 +394,37 @@
       status('forceSyncStatus', `Запрос создан: ${S.formatDate(data.requested_at)}. Автоматы синхронизируются при активном интернет-соединении.`, 'success');
     } catch (error) { status('forceSyncStatus', error.message, 'error'); }
     finally { $('forceSyncButton').disabled = false; }
+  }
+
+  function readThemeForm() {
+    return { title:$('themeTitle').value.trim(), subtitle:$('themeSubtitle').value.trim(), logo:$('themeLogo').value.trim(), logoUrl:$('themeLogoUrl').value.trim(), hint:$('themeHint').value.trim(), accent:$('themeAccent').value, accent2:$('themeAccent2').value, background:$('themeBackground').value, backgroundImage:$('themeBackgroundImage').value.trim() };
+  }
+  async function loadTheme() {
+    const data = await invoke('admin-api', { action:'get_kiosk_theme' });
+    const t = data.theme || {};
+    $('themeTitle').value = t.title || 'СИБКОДБОКС'; $('themeSubtitle').value = t.subtitle || 'АРКАДНЫЙ ИГРОВОЙ АВТОМАТ';
+    $('themeLogo').value = t.logo || 'S+'; $('themeLogoUrl').value = t.logoUrl || ''; $('themeHint').value = t.hint || 'Отсканируйте QR-код для доступа';
+    $('themeAccent').value = t.accent || '#16d9f2'; $('themeAccent2').value = t.accent2 || '#31e79a';
+    $('themeBackground').value = t.background || '#050914'; $('themeBackgroundImage').value = t.backgroundImage || '';
+  }
+  async function saveTheme() {
+    try { await invoke('admin-api', { action:'set_kiosk_theme', theme:readThemeForm() }); status('themeStatus','Оформление сохранено. Онлайн-автоматы применят его через Realtime, остальные — при следующем подключении.','success'); }
+    catch (error) { status('themeStatus',error.message,'error'); }
+  }
+  async function loadAdmins() {
+    const data = await invoke('admin-api', { action:'list_admins' });
+    const host = $('adminsList'); host.replaceChildren();
+    if (!data.admins?.length) { host.textContent = 'Администраторы не найдены.'; return; }
+    data.admins.forEach(a => {
+      const row = document.createElement('div'); row.className='list-row';
+      const main=document.createElement('div'); const title=document.createElement('div'); title.className='list-main'; title.textContent=a.username || a.id;
+      const sub=document.createElement('div'); sub.className='list-sub'; sub.textContent=`${a.id} · ${a.role}`; main.append(title,sub);
+      const select=document.createElement('select'); ['teacher','developer','superadmin'].forEach(r=>select.add(new Option(r,r))); select.value=a.role;
+      select.addEventListener('change',async()=>{ try { await invoke('admin-api',{action:'set_admin_role',user_id:a.id,role:select.value}); toast('Роль обновлена.'); } catch(e){ toast(e.message,true); select.value=a.role; } });
+      const revoke=document.createElement('button'); revoke.className='btn danger'; revoke.type='button'; revoke.textContent='ОТОЗВАТЬ ДОСТУП';
+      revoke.addEventListener('click',async()=>{ if(!confirm(`Отозвать административный доступ у ${a.username || a.id}?`)) return; try { await invoke('admin-api',{action:'revoke_admin',user_id:a.id}); toast('Доступ отозван.'); await loadAdmins(); } catch(e){ toast(e.message,true); } });
+      row.append(main,select,revoke); host.append(row);
+    });
   }
 
   function printQr() {
@@ -407,6 +449,9 @@
     $('refreshOffendersButton').addEventListener('click', () => loadOffenders().catch(error => toast(error.message, true)));
     $('saveStoplistButton').addEventListener('click', saveStoplist);
     $('saveMaintenanceButton').addEventListener('click', saveMaintenance);
+    $('saveThemeButton').addEventListener('click', saveTheme);
+    $('loadThemeButton').addEventListener('click', () => loadTheme().catch(e => status('themeStatus',e.message,'error')));
+    $('refreshAdminsButton').addEventListener('click', () => loadAdmins().catch(e => status('adminsStatus',e.message,'error')));
     $('forceSyncButton').addEventListener('click', forceSync);
     $('editGameForm').addEventListener('submit', saveGameEdits);
     $('printQrButton').addEventListener('click', printQr);

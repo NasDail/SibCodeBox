@@ -14,3 +14,14 @@
 @media(max-width:620px){.topbar{height:76px;padding:0 12px}.clock-block strong{font-size:14px}.eyebrow{font-size:8px}.cloud-badge{display:none}.round-btn{width:36px;height:36px}.main-layout{height:calc(100vh - 106px);padding:18px 13px 35px;justify-content:flex-start}.intro-row h1{font-size:25px}.carousel-wrap{min-height:210px;margin-top:12px}.game-card{flex-basis:145px;height:155px}.game-info{padding-right:0;max-width:100%}.game-info h2{font-size:31px}.game-info p{font-size:12px;max-width:100%;padding-right:0}.game-info-footer{gap:10px;flex-wrap:wrap}.scanner-dock{width:165px;right:9px;bottom:34px;padding:8px}.scanner-preview{height:75px}.scanner-head>div{font-size:8px}.scanner-foot span{font-size:8px}.camera-btn{font-size:8px;padding:7px}.bottom-bar{padding:0 9px;gap:8px;font-size:7px}.settings-grid{grid-template-columns:1fr}.record-row{grid-template-columns:28px minmax(0,1fr) 60px}.record-date{display:none}.record-score{font-size:14px}.modal-card{padding:19px}.modal-actions{flex-direction:column}}
 
 .serial-log{width:100%;max-height:110px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 12px;border:1px solid rgba(150,190,255,.15);border-radius:10px;background:rgba(0,0,0,.35);color:#90efca;font:11px/1.5 ui-monospace,Consolas,monospace}
+
+/* SCBB UX refresh: плавные переходы, QR-статусы и контраст */
+.carousel-rail{transition:transform 900ms cubic-bezier(.22,.75,.22,1)}
+.game-card{transition:transform 700ms cubic-bezier(.2,.8,.2,1),filter 700ms,opacity 700ms}
+.scanner-state{display:block;color:var(--cyan);font-size:10px;font-weight:900;letter-spacing:1.5px;margin-bottom:5px}
+.scanner-preview{border-color:rgba(22,217,242,.5);box-shadow:0 0 0 1px rgba(22,217,242,.12),0 0 24px rgba(22,217,242,.13);animation:scannerBreath 3s ease-in-out infinite}
+@keyframes scannerBreath{0%,100%{box-shadow:0 0 0 1px rgba(22,217,242,.1),0 0 15px rgba(22,217,242,.08)}50%{box-shadow:0 0 0 2px rgba(22,217,242,.22),0 0 30px rgba(22,217,242,.2)}}
+.maintenance-reason{color:#c7d7e8;font-size:13px;margin-top:12px}
+.brand-mark img{width:100%;height:100%;object-fit:contain;border-radius:8px}
+
+.hero-meta{display:flex;flex-wrap:wrap;gap:10px 20px;margin-top:12px;color:#91a9c5;font-size:9px;font-weight:800;letter-spacing:1px}.hero-meta span{display:flex;gap:7px;align-items:center}.hero-meta b{color:#d8eaff;font-size:11px;letter-spacing:0}

@@ -7,7 +7,7 @@
 'use strict';
 const DB_NAME = 'sibkodbox-assets';
 const DB_VERSION = 1;
-const SHELL_CACHE = 'scbb-shell-v1';
+const SHELL_CACHE = 'scbb-shell-v2';
 const CDN_CACHE = 'scbb-cdn-v1';
 const ROUTE_MARKER = '/__scbb_offline__/';
 const SHELL_FILES = [

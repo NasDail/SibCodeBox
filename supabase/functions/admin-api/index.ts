@@ -108,24 +108,79 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === "get_maintenance") {
-      const { data, error } = await client.from("config").select("key,value").in("key", ["maintenance_mode", "maintenance_message"]);
+      const { data, error } = await client.from("config").select("key,value").in("key", ["maintenance_mode", "maintenance_message", "maintenance_reason"]);
       if (error) throw error;
       const config = Object.fromEntries((data || []).map((row) => [row.key, row.value]));
-      return jsonResponse({ ok: true, mode: config.maintenance_mode || "off", message: config.maintenance_message || "Идут технические работы." });
+      return jsonResponse({ ok: true, mode: config.maintenance_mode || "off", message: config.maintenance_message || "Идут технические работы.", reason: config.maintenance_reason || "" });
     }
 
     if (action === "set_maintenance") {
       const mode = body.mode === "on" ? "on" : "off";
-      const message = stringValue(body.message, 500) || "Идут технические работы. Автомат скоро вернётся!";
+      const message = stringValue(body.message, 500) || "Автомат временно недоступен.";
+      const reason = stringValue(body.reason, 500);
+      if (mode === "on" && reason.length < 5) return errorResponse("Укажите причину отключения (не менее 5 символов).");
       const { error } = await client.from("config").upsert([
         { key: "maintenance_mode", value: mode }, { key: "maintenance_message", value: message },
+        { key: "maintenance_reason", value: mode === "on" ? reason : "" },
       ]);
       if (error) throw error;
       return jsonResponse({ ok: true });
     }
 
+    if (action === "get_kiosk_theme") {
+      const { data, error } = await client.from("config").select("value").eq("key", "kiosk_theme").maybeSingle();
+      if (error) throw error;
+      let theme: Record<string, unknown> = {};
+      try { theme = JSON.parse(data?.value || "{}"); } catch { /* use defaults */ }
+      return jsonResponse({ ok: true, theme });
+    }
+
+    if (action === "set_kiosk_theme") {
+      if (admin.role !== "superadmin") return errorResponse("Только главный администратор может менять оформление.", 403);
+      const raw = (body.theme && typeof body.theme === "object" ? body.theme : {}) as Record<string, unknown>;
+      const color = (value: unknown, fallback: string) => /^#[0-9a-fA-F]{6}$/.test(String(value || "")) ? String(value) : fallback;
+      const theme = {
+        accent: color(raw.accent, "#16d9f2"), accent2: color(raw.accent2, "#31e79a"),
+        background: color(raw.background, "#050914"), logo: stringValue(raw.logo, 12) || "S+",
+        logoUrl: /^https:\/\//i.test(String(raw.logoUrl || "")) ? stringValue(raw.logoUrl, 500) : "",
+        title: stringValue(raw.title, 60) || "СИБКОДБОКС", subtitle: stringValue(raw.subtitle, 100) || "АРКАДНЫЙ ИГРОВОЙ АВТОМАТ",
+        hint: stringValue(raw.hint, 140) || "Отсканируйте QR-код для доступа",
+        backgroundImage: /^https:\/\//i.test(String(raw.backgroundImage || "")) ? stringValue(raw.backgroundImage, 500) : ""
+      };
+      const { error } = await client.from("config").upsert({ key: "kiosk_theme", value: JSON.stringify(theme) });
+      if (error) throw error;
+      return jsonResponse({ ok: true, theme, updated_at: new Date().toISOString() });
+    }
+
+    if (action === "list_admins") {
+      if (admin.role !== "superadmin") return errorResponse("Только главный администратор может управлять пользователями.", 403);
+      const { data, error } = await client.from("admins").select("id,username,role,created_at").order("created_at", { ascending: true });
+      if (error) throw error;
+      return jsonResponse({ ok: true, admins: data || [] });
+    }
+
+    if (action === "set_admin_role") {
+      if (admin.role !== "superadmin") return errorResponse("Недостаточно прав.", 403);
+      const userId = stringValue(body.user_id, 80);
+      const role = stringValue(body.role, 20);
+      if (!userId || !["teacher", "developer", "superadmin"].includes(role)) return errorResponse("Некорректная роль или пользователь.");
+      if (userId === admin.userId && role !== "superadmin") return errorResponse("Нельзя снять собственную роль главного администратора.", 403);
+      const { error } = await client.from("admins").update({ role }).eq("id", userId);
+      if (error) throw error;
+      return jsonResponse({ ok: true });
+    }
+
+    if (action === "revoke_admin") {
+      if (admin.role !== "superadmin") return errorResponse("Недостаточно прав.", 403);
+      const userId = stringValue(body.user_id, 80);
+      if (!userId || userId === admin.userId) return errorResponse("Нельзя отозвать собственный доступ.", 403);
+      const { error } = await client.from("admins").delete().eq("id", userId);
+      if (error) throw error;
+      return jsonResponse({ ok: true });
+    }
+
     if (action === "force_sync") {
-      if (admin.role !== "developer") return errorResponse("Только разработчик может принудительно синхронизировать автоматы.", 403);
+      if (!["developer", "superadmin"].includes(admin.role)) return errorResponse("Недостаточно прав.", 403);
       const requestedAt = new Date().toISOString();
       const { error } = await client.from("config").upsert({ key: "catalog_sync_version", value: requestedAt });
       if (error) throw error;
@@ -133,7 +188,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === "update_game") {
-      if (admin.role !== "developer") return errorResponse("Редактирование доступно только разработчику.", 403);
+      if (!["developer", "superadmin"].includes(admin.role)) return errorResponse("Недостаточно прав.", 403);
       const game = (body.game || {}) as Record<string, unknown>;
       const id = stringValue(game.id, 120);
       const patch = {
@@ -148,7 +203,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === "delete_game") {
-      if (admin.role !== "developer") return errorResponse("Удаление доступно только разработчику.", 403);
+      if (!["developer", "superadmin"].includes(admin.role)) return errorResponse("Недостаточно прав.", 403);
       const id = stringValue(body.game_id, 120);
       const { error } = await client.from("games").update({ is_active: false, updated_at: new Date().toISOString() }).eq("id", id);
       if (error) throw error;
